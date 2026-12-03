@@ -1,0 +1,23 @@
+# 등록된 모델 ID 확인
+curl.exe -sS "$base/models" -H "Authorization: Bearer $key"
+
+
+$key = 'eaf99ef9cefc8173848c44399910e9fe06ec360be5353a0db196725dd418832f'
+$base = 'http://127.0.0.1:8000/v1'
+$json = @{
+    model = 'deepseek-ai_DeepSeek-R1-0528-Qwen3-8B-IQ2_M'
+    messages = @(@{ role = 'user'; content = '한 문장으로 자기소개해 줘.' })
+    max_tokens = 128
+    stream = $true
+} | ConvertTo-Json -Depth 5 -Compress
+
+$body = [IO.Path]::GetTempFileName()
+try {
+    [IO.File]::WriteAllText($body, $json, [Text.UTF8Encoding]::new($false))
+    curl.exe -sS -N "$base/chat/completions" `
+        -H "Authorization: Bearer $key" `
+        -H 'Content-Type: application/json' `
+        --data-binary "@$body"
+} finally {
+    Remove-Item -LiteralPath $body
+}

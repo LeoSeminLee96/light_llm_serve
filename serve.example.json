@@ -1,0 +1,51 @@
+{
+  "port": 8040,
+  "backend_dir": "runtime",
+  "backend_files": {
+    "llama-server.exe": "REPLACE_WITH_VERIFIED_SHA256"
+  },
+  "models_dir": "models",
+  "memory_budget_mib": 4096,
+  "max_loaded": 1,
+  "models": [
+    {
+      "id": "local-chat",
+      "weights": {
+        "file": "chat-model.Q4_K_M.gguf",
+        "sha256": "REPLACE_WITH_VERIFIED_SHA256"
+      },
+      "template": "chatml",
+      "device": "hybrid",
+      "gpu_layers": 8,
+      "context": 2048,
+      "threads": 4,
+      "kv_cache": "f16",
+      "kv_cache_on_cpu": true,
+      "overhead_mib": 512,
+      "generation": {
+        "max_tokens": 256,
+        "max_tokens_limit": 512,
+        "temperature": 0.7,
+        "top_p": 0.95
+      }
+    },
+    {
+      "id": "local-chat-2",
+      "weights": {
+        "file": "another-chat-model.Q4_K_M.gguf",
+        "sha256": "REPLACE_WITH_VERIFIED_SHA256"
+      },
+      "template": "llama3",
+      "device": "auto",
+      "vram_reserve_mib": 1024,
+      "context": 2048,
+      "threads": 4,
+      "kv_cache": "f16",
+      "overhead_mib": 512,
+      "generation": {
+        "max_tokens": 128,
+        "max_tokens_limit": 512
+      }
+    }
+  ]
+}
