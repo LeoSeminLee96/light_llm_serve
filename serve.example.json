@@ -14,7 +14,7 @@
         "file": "chat-model.Q4_K_M.gguf",
         "sha256": "REPLACE_WITH_VERIFIED_SHA256"
       },
-      "template": "chatml",
+      "template": "auto",
       "device": "hybrid",
       "gpu_layers": 8,
       "context": 2048,
@@ -25,7 +25,7 @@
       "generation": {
         "max_tokens": 256,
         "max_tokens_limit": 512,
-        "temperature": 0.7,
+        "temperature": 0.1,
         "top_p": 0.95
       }
     },

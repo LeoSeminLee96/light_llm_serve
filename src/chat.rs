@@ -1,4 +1,4 @@
-use crate::config::{Model, TEMPERATURE_RANGE, TOP_P_RANGE};
+use crate::config::{DEFAULT_TEMPERATURE, Model, TEMPERATURE_RANGE, TOP_P_RANGE};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -137,6 +137,11 @@ struct Image {
 }
 
 impl Chat {
+    pub fn parse(body: &[u8]) -> serde_json::Result<Self> {
+        let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+        serde_json::from_slice(body)
+    }
+
     pub fn streaming(&self) -> bool {
         self.stream.unwrap_or(false)
     }
@@ -150,7 +155,11 @@ impl Chat {
             );
         }
         self.max_tokens = Some(max_tokens);
-        self.temperature = self.temperature.or(defaults.temperature);
+        self.temperature = Some(
+            self.temperature
+                .or(defaults.temperature)
+                .unwrap_or(DEFAULT_TEMPERATURE),
+        );
         self.top_p = self.top_p.or(defaults.top_p);
         self.validate_messages(model.projector.is_some())
     }
@@ -245,6 +254,19 @@ fn valid_png(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_utf8_with_or_without_one_bom() {
+        let json = "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"안녕하세요\"}]}\r\n";
+        let body = format!("\u{feff}{json}");
+        let plain = Chat::parse(json.as_bytes()).unwrap();
+        let with_bom = Chat::parse(body.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(plain).unwrap(),
+            serde_json::to_value(with_bom).unwrap()
+        );
+        assert!(Chat::parse(format!("\u{feff}{body}").as_bytes()).is_err());
+    }
 
     #[test]
     fn applies_model_defaults_and_checks_request_overrides() {

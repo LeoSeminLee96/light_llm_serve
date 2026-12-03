@@ -50,8 +50,8 @@ fn run() -> io::Result<()> {
         let _bundle = artifact::verify_bundle(&config)?;
         for model in &config.models {
             let footprint = artifact::model_footprint(&config, model)?;
-            artifact::verify_model(&config.models_dir, model, footprint)?;
-            println!("Verified {}", model.id);
+            let (_files, template) = artifact::verify_model(&config.models_dir, model, footprint)?;
+            println!("Verified {} ({})", model.id, template.name());
         }
         return Ok(());
     }
@@ -132,8 +132,11 @@ fn serve(client: TcpStream, pool: &Pool, secret: &[u8; 32]) -> io::Result<()> {
         return error(wire, 400, "Expected an HTTP/1.1 request");
     };
     let port = pool.config.port;
-    let host = request.field("host");
-    if host != Some(&format!("127.0.0.1:{port}")) && host != Some(&format!("localhost:{port}")) {
+    let port_text = port.to_string();
+    if !matches!(
+        request.field("host").and_then(|host| host.split_once(':')),
+        Some(("127.0.0.1" | "localhost" | "host.docker.internal", host_port)) if host_port == port_text
+    ) {
         return error(wire, 403, "Use the local server address");
     }
     if request.field("origin").is_some() {
@@ -142,7 +145,7 @@ fn serve(client: TcpStream, pool: &Pool, secret: &[u8; 32]) -> io::Result<()> {
     if !authorized(request.field("authorization"), secret) {
         return error(wire, 401, "Invalid API key");
     }
-    if ["transfer-encoding", "content-encoding", "expect", "upgrade"]
+    if ["transfer-encoding", "content-encoding", "upgrade"]
         .iter()
         .any(|field| request.field(field).is_some())
     {
@@ -151,6 +154,10 @@ fn serve(client: TcpStream, pool: &Pool, secret: &[u8; 32]) -> io::Result<()> {
     let Ok(length) = request.length() else {
         return error(wire, 400, "Invalid Content-Length");
     };
+    let expect = request.field("expect");
+    if expect.is_some_and(|value| !value.eq_ignore_ascii_case("100-continue")) {
+        return error(wire, 417, "Unsupported HTTP expectation");
+    }
     match (method, path) {
         ("POST", "/shutdown") => {
             if length.unwrap_or(0) != 0 {
@@ -189,14 +196,20 @@ fn serve(client: TcpStream, pool: &Pool, secret: &[u8; 32]) -> io::Result<()> {
             }) {
                 return error(wire, 415, "Expected application/json");
             }
+            if expect.is_some() {
+                wire.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            }
             let mut body = vec![0; length];
             if reader.read_exact(&mut body).is_err() {
                 return error(reader.get_mut(), 400, "Incomplete request body");
             }
+            let chat = Chat::parse(&body);
+            drop(body);
             let wire = reader.get_mut();
-            match serde_json::from_slice::<Chat>(&body) {
+            match chat {
                 Ok(chat) => execute(wire, pool, chat),
-                Err(_) => error(wire, 400, "Invalid or unsupported chat request"),
+                Err(err) if err.is_data() => error(wire, 400, "Invalid or unsupported chat fields"),
+                Err(_) => error(wire, 400, "Malformed chat JSON. Send UTF-8 JSON"),
             }
         }
         _ => error(wire, 404, "Unknown endpoint"),

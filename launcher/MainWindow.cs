@@ -613,7 +613,7 @@ namespace LightLlmLauncher
         public readonly FileInput Weights = new FileInput("GGUF 모델");
         public readonly FileInput Projector = new FileInput("프로젝터 (선택)");
         readonly TextBox id = new TextBox { Width = 205, MaxLength = 160 };
-        readonly ComboBox template = Ui.Choices("chatml", "llama2", "llama3", "gemma", "deepseek3", "phi3", "phi4", "mistral-v7", "smolvlm");
+        readonly ComboBox template = Ui.Choices("auto", "chatml", "llama2", "llama3", "gemma", "deepseek3", "phi3", "phi4", "mistral-v7", "smolvlm");
         readonly ComboBox device = Ui.Choices("CPU", "CPU + GPU 자동", "CPU + GPU 수동", "GPU 최대 사용");
         static readonly string[] Devices = { "cpu", "auto", "hybrid", "gpu" };
         readonly ComboBox cache = Ui.Choices("f16", "q8_0", "q4_0");
@@ -649,7 +649,7 @@ namespace LightLlmLauncher
             var generation = Group(layout, "응답 생성");
             generation.Controls.Add(Ui.Row(Ui.Label("기본 max_tokens"), maxTokens, Ui.Label("요청별 출력 상한"), maxTokensLimit));
             generation.Controls.Add(Ui.Row(useTemperature, temperature, useTopP, topP));
-            generation.Controls.Add(Ui.Label("API 요청 값이 기본값보다 우선합니다. 체크를 끄면 런타임의 샘플링 기본값을 사용합니다."));
+            generation.Controls.Add(Ui.Label("API 요청 값이 우선합니다. 체크를 끄면 온도는 0.1, top_p는 런타임 기본값을 사용합니다."));
             var validationError = Ui.Label("");
             validationError.ForeColor = Color.Firebrick;
             validationError.MaximumSize = new Size(650, 0);
@@ -694,7 +694,7 @@ namespace LightLlmLauncher
             if (model.Generation == null) throw new InvalidDataException("응답 생성 설정이 올바르지 않습니다.");
             maxTokens.Value = model.Generation.MaxTokens;
             maxTokensLimit.Value = model.Generation.MaxTokensLimit;
-            SetSampling(useTemperature, temperature, model.Generation.Temperature, 0.7m);
+            SetSampling(useTemperature, temperature, model.Generation.Temperature, 0.1m);
             SetSampling(useTopP, topP, model.Generation.TopP, 0.95m);
             Weights.Set(model.Weights, folder);
             Projector.Set(model.Projector, folder);

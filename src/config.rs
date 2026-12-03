@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 pub const MIB: u64 = 1024 * 1024;
+pub const DEFAULT_TEMPERATURE: f32 = 0.1;
 pub const TEMPERATURE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=2.0;
 pub const TOP_P_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 
@@ -35,6 +36,7 @@ pub struct Model {
     pub vram_reserve_mib: Option<u32>,
     #[serde(default)]
     pub kv_cache_on_cpu: bool,
+    #[serde(default)]
     pub template: Template,
     #[serde(default)]
     pub kv_cache: KvCache,
@@ -85,9 +87,11 @@ pub enum Device {
     Gpu,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Template {
+    #[default]
+    Auto,
     Chatml,
     Llama2,
     Llama3,
@@ -103,6 +107,7 @@ pub enum Template {
 impl Template {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Chatml => "chatml",
             Self::Llama2 => "llama2",
             Self::Llama3 => "llama3",
@@ -112,6 +117,38 @@ impl Template {
             Self::Phi4 => "phi4",
             Self::MistralV7 => "mistral-v7",
             Self::Smolvlm => "smolvlm",
+        }
+    }
+
+    pub fn detect(embedded: &str) -> Option<Self> {
+        // Read prompt delimiters without evaluating the embedded template.
+        let matches = |markers: &[&str]| markers.iter().all(|marker| embedded.contains(marker));
+        let candidates: &[(Self, &[&str])] = &[
+            (
+                Self::Deepseek3,
+                &["<｜User｜>", "<｜Assistant｜>", "<｜end▁of▁sentence｜>"],
+            ),
+            (
+                Self::Llama3,
+                &["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
+            ),
+            (Self::Gemma, &["<start_of_turn>", "<end_of_turn>"]),
+            (Self::MistralV7, &["[INST]", "[/INST]", "[SYSTEM_PROMPT]"]),
+            (Self::Llama2, &["[INST]", "[/INST]", "<<SYS>>"]),
+            (Self::Smolvlm, &["<end_of_utterance>"]),
+            (Self::Phi3, &["<|end|>", "<|assistant|>"]),
+            (Self::Phi4, &["<|im_start|>", "<|im_sep|>", "<|im_end|>"]),
+        ];
+        let chatml = matches(&["<|im_start|>", "<|im_end|>"]);
+        let mut found = candidates.iter().filter(|(_, markers)| matches(markers));
+        match (found.next(), found.next()) {
+            (Some((template, _)), None)
+                if !chatml || matches!(template, Self::Phi4 | Self::Smolvlm) =>
+            {
+                Some(*template)
+            }
+            (None, None) if chatml => Some(Self::Chatml),
+            _ => None,
         }
     }
 }
@@ -382,6 +419,16 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_known_template_delimiters_and_rejects_ambiguous_metadata() {
+        let deepseek = "<｜User｜>{{ message.content }}<｜Assistant｜><｜end▁of▁sentence｜>";
+        let chatml = "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>";
+        assert_eq!(Template::detect(deepseek), Some(Template::Deepseek3));
+        assert_eq!(Template::detect(chatml), Some(Template::Chatml));
+        assert_eq!(Template::detect(&format!("{deepseek} {chatml}")), None);
+        assert_eq!(Template::detect("{{ message.content }}"), None);
+    }
 
     #[test]
     fn validates_device_options_and_preserves_legacy_defaults() {

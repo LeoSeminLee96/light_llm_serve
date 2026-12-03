@@ -199,6 +199,7 @@ pub fn respond(wire: &mut impl Write, code: u16, body: &[u8]) -> io::Result<()> 
         404 => "Not Found",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",

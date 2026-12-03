@@ -75,7 +75,7 @@ namespace LightLlmLauncher
         [DataMember(Name = "id", IsRequired = true)] public string Id;
         [DataMember(Name = "weights", IsRequired = true)] public Artifact Weights;
         [DataMember(Name = "projector", EmitDefaultValue = false)] public Artifact Projector;
-        [DataMember(Name = "template", IsRequired = true)] public string Template;
+        [DataMember(Name = "template")] public string Template;
         [DataMember(Name = "device")] public string Device;
         [DataMember(Name = "gpu_layers", EmitDefaultValue = false)] public int? GpuLayers;
         [DataMember(Name = "vram_reserve_mib", EmitDefaultValue = false)] public int? VramReserveMiB;
@@ -93,7 +93,7 @@ namespace LightLlmLauncher
 
         void SetDefaults()
         {
-            Template = "chatml";
+            Template = "auto";
             Device = "cpu";
             Cache = "f16";
             Context = 2048;

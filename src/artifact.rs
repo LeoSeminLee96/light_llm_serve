@@ -1,4 +1,4 @@
-use crate::config::{Config, Digest as Expected, MIB, Model, invalid, open_file};
+use crate::config::{Config, Digest as Expected, MIB, Model, Template, invalid, open_file};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek};
@@ -51,19 +51,27 @@ pub fn model_footprint(config: &Config, model: &Model) -> io::Result<u64> {
     Ok(footprint)
 }
 
-pub fn verify_model(dir: &Path, model: &Model, footprint: u64) -> io::Result<Vec<File>> {
+pub fn verify_model(
+    dir: &Path,
+    model: &Model,
+    footprint: u64,
+) -> io::Result<(Vec<File>, Template)> {
     let mut left = footprint - u64::from(model.overhead_mib) * MIB;
     let mut files = Vec::new();
+    let mut template = model.template;
     for artifact in std::iter::once(&model.weights).chain(model.projector.iter()) {
         let (mut file, len) = verify(&dir.join(&artifact.file), artifact.sha256, left)?;
-        check_gguf(&mut file, len)?;
+        let detected = check_gguf(&mut file, len, template == Template::Auto)?;
+        if template == Template::Auto {
+            template = detected.ok_or_else(|| invalid("No supported chat template detected in the model GGUF. Select a built-in template explicitly"))?;
+        }
         files.push(file);
         left -= len;
     }
     if left != 0 {
         return Err(invalid("model footprint changed after sizing"));
     }
-    Ok(files)
+    Ok((files, template))
 }
 
 fn verify(path: &Path, expected: Expected, max_len: u64) -> io::Result<(File, u64)> {
@@ -90,7 +98,7 @@ fn verify(path: &Path, expected: Expected, max_len: u64) -> io::Result<(File, u6
 
 // Validate the file header and the metadata envelope before handing it to the native parser.
 // Reject split models because a worker might discover shard paths outside this manifest.
-fn check_gguf(file: &mut File, len: u64) -> io::Result<()> {
+fn check_gguf(file: &mut File, len: u64, detect_template: bool) -> io::Result<Option<Template>> {
     let mut reader = BufReader::new(file.take(len.min(128 * 1024 * 1024)));
     if read::<4>(&mut reader)? != *b"GGUF" || u32::from_le_bytes(read(&mut reader)?) != 3 {
         return Err(invalid("expected a little-endian GGUF v3 file"));
@@ -101,6 +109,7 @@ fn check_gguf(file: &mut File, len: u64) -> io::Result<()> {
         return Err(invalid("GGUF header exceeds supported counts"));
     }
     let mut keys = std::collections::HashSet::new();
+    let mut template = None;
     for _ in 0..entries {
         let len = number(&mut reader)?;
         if !(1..=256).contains(&len) {
@@ -108,6 +117,7 @@ fn check_gguf(file: &mut File, len: u64) -> io::Result<()> {
         }
         let mut key = vec![0; len as usize];
         reader.read_exact(&mut key)?;
+        let read_template = detect_template && key == b"tokenizer.chat_template";
         if !key
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
@@ -130,11 +140,21 @@ fn check_gguf(file: &mut File, len: u64) -> io::Result<()> {
             } else {
                 skip_value(&mut reader, element, count)?;
             }
+        } else if read_template && kind == 8 {
+            let size = number(&mut reader)?;
+            if size > 64 * 1024 {
+                return Err(invalid("GGUF chat template exceeds 64 KiB"));
+            }
+            let mut embedded = vec![0; size as usize];
+            reader.read_exact(&mut embedded)?;
+            let embedded = std::str::from_utf8(&embedded)
+                .map_err(|_| invalid("GGUF chat template must be UTF-8"))?;
+            template = Template::detect(embedded);
         } else {
             skip_value(&mut reader, kind, 1)?;
         }
     }
-    Ok(())
+    Ok(template)
 }
 
 fn read<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {

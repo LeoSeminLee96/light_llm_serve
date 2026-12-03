@@ -1,23 +1,27 @@
 use crate::artifact::{model_footprint, verify_bundle, verify_model};
-use crate::config::{BACKEND_NAME, Config, Device, MIB, Model, invalid};
+use crate::config::{BACKEND_NAME, Config, Device, MIB, Model, Template, invalid};
 use crate::http::upstream;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(350);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_WAITERS: usize = 4;
 
 pub struct Pool {
     pub config: Config,
     model_sizes: Vec<u64>,
     slots: Mutex<Vec<Slot>>,
+    available: Condvar,
+    waiters: AtomicUsize,
     sequence: AtomicU64,
     stopping: AtomicBool,
     secret: [u8; 32],
@@ -104,6 +108,7 @@ impl Drop for Lease<'_> {
             } else if worker.stop().is_err() {
                 slots[self.index] = Slot::Broken(worker);
             }
+            self.pool.available.notify_all();
         }
     }
 }
@@ -112,6 +117,14 @@ impl Drop for Lease<'_> {
 pub enum AcquireError {
     Busy,
     Start,
+}
+
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Pool {
@@ -129,6 +142,8 @@ impl Pool {
             config,
             model_sizes,
             slots: Mutex::new(slots),
+            available: Condvar::new(),
+            waiters: AtomicUsize::new(0),
             sequence: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             secret,
@@ -139,30 +154,13 @@ impl Pool {
     pub fn acquire(&self, index: usize) -> Result<Lease<'_>, AcquireError> {
         {
             let mut slots = self.slots.lock().map_err(|_| AcquireError::Start)?;
-            self.check_running().map_err(|_| AcquireError::Start)?;
-            for slot in slots.iter_mut() {
-                if let Slot::Broken(worker) = slot {
-                    if worker.stop().is_ok() {
-                        *slot = Slot::Empty;
-                    }
-                }
+            let lease = match self.claim(&mut slots, index) {
+                Err(AcquireError::Busy) => self.wait_for_slot(slots, index),
+                result => result,
+            }?;
+            if let Some(lease) = lease {
+                return Ok(lease);
             }
-            match std::mem::replace(&mut slots[index], Slot::Empty) {
-                Slot::Idle(mut worker, _) => match worker.child.try_wait() {
-                    Ok(None) => return Ok(self.lease(&mut slots[index], index, worker)),
-                    Ok(Some(_)) => {}
-                    Err(_) => {
-                        slots[index] = Slot::Broken(worker);
-                        return Err(AcquireError::Start);
-                    }
-                },
-                Slot::Empty => {}
-                slot => {
-                    slots[index] = slot;
-                    return Err(AcquireError::Busy);
-                }
-            }
-            self.reserve(&mut slots, index)?;
         }
         let result = self.load(index);
         let mut slots = self.slots.lock().map_err(|_| AcquireError::Start)?;
@@ -182,6 +180,7 @@ impl Pool {
                 slots[index] = failed
                     .worker
                     .map_or(Slot::Empty, |worker| Slot::Broken(*worker));
+                self.available.notify_all();
                 eprintln!(
                     "Could not load model {}: {}",
                     self.config.models[index].id, failed.error
@@ -191,12 +190,73 @@ impl Pool {
         }
     }
 
+    fn wait_for_slot(
+        &self,
+        mut slots: MutexGuard<'_, Vec<Slot>>,
+        index: usize,
+    ) -> Result<Option<Lease<'_>>, AcquireError> {
+        self.waiters
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_WAITERS).then_some(n + 1)
+            })
+            .map_err(|_| AcquireError::Busy)?;
+        let _waiting = Waiting(&self.waiters);
+        let deadline = Instant::now() + QUEUE_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (guard, timeout) = self
+                .available
+                .wait_timeout(slots, remaining)
+                .map_err(|_| AcquireError::Start)?;
+            slots = guard;
+            self.check_running().map_err(|_| AcquireError::Start)?;
+            if timeout.timed_out() || Instant::now() >= deadline {
+                return Err(AcquireError::Busy);
+            }
+            match self.claim(&mut slots, index) {
+                Err(AcquireError::Busy) => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn claim(&self, slots: &mut [Slot], index: usize) -> Result<Option<Lease<'_>>, AcquireError> {
+        self.check_running().map_err(|_| AcquireError::Start)?;
+        for slot in slots.iter_mut() {
+            if let Slot::Broken(worker) = slot {
+                if worker.stop().is_ok() {
+                    *slot = Slot::Empty;
+                    self.available.notify_all();
+                }
+            }
+        }
+        match std::mem::replace(&mut slots[index], Slot::Empty) {
+            Slot::Idle(mut worker, _) => match worker.child.try_wait() {
+                Ok(None) => return Ok(Some(self.lease(&mut slots[index], index, worker))),
+                Ok(Some(_)) => self.available.notify_all(),
+                Err(_) => {
+                    slots[index] = Slot::Broken(worker);
+                    return Err(AcquireError::Start);
+                }
+            },
+            Slot::Empty => {}
+            slot => {
+                slots[index] = slot;
+                return Err(AcquireError::Busy);
+            }
+        }
+        self.reserve(slots, index)?;
+        Ok(None)
+    }
+
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
 
     pub fn request_shutdown(&self) {
+        let _slots = self.slots.lock();
         self.stopping.store(true, Ordering::Release);
+        self.available.notify_all();
     }
 
     pub fn stop_workers(&self) {
@@ -263,6 +323,8 @@ impl Pool {
             if let Slot::Idle(mut worker, _) = std::mem::replace(&mut slots[i], Slot::Empty) {
                 if worker.stop().is_err() {
                     slots[i] = Slot::Broken(worker);
+                } else {
+                    self.available.notify_all();
                 }
             }
         }
@@ -270,9 +332,10 @@ impl Pool {
 
     fn load(&self, index: usize) -> Result<Worker, Failed> {
         let model = &self.config.models[index];
-        let files = verify_model(&self.config.models_dir, model, self.model_sizes[index])?;
+        let (files, template) =
+            verify_model(&self.config.models_dir, model, self.model_sizes[index])?;
 
-        let mut worker = self.spawn(model, model.device)?;
+        let mut worker = self.spawn(model, template, model.device)?;
         if let Err(error) = worker.ready(self) {
             if worker.stop().is_err() {
                 worker._files = files;
@@ -285,7 +348,7 @@ impl Pool {
                 return Err(error.into());
             }
             eprintln!("Auto placement failed for {}; retrying on CPU", model.id);
-            worker = self.spawn(model, Device::Cpu)?;
+            worker = self.spawn(model, template, Device::Cpu)?;
             if let Err(error) = worker.ready(self) {
                 worker._files = files;
                 let retained = worker.stop().is_err().then(|| Box::new(worker));
@@ -299,7 +362,7 @@ impl Pool {
         Ok(worker)
     }
 
-    fn spawn(&self, model: &Model, device: Device) -> io::Result<Worker> {
+    fn spawn(&self, model: &Model, template: Template, device: Device) -> io::Result<Worker> {
         self.check_running()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -339,7 +402,7 @@ impl Pool {
             .args([
                 "--no-jinja",
                 "--chat-template",
-                model.template.name(),
+                template.name(),
                 "--check-tensors",
             ])
             .args([

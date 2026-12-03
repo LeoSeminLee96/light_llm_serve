@@ -45,18 +45,24 @@ $request = @{
     messages = @(@{ role = 'user'; content = 'Explain what you can do in one sentence.' })
     max_tokens = 128
 } | ConvertTo-Json -Depth 5
-Invoke-RestMethod "$baseUrl/v1/chat/completions" -Method Post -Headers $headers -Body $request -ContentType 'application/json'
+Invoke-RestMethod "$baseUrl/v1/chat/completions" -Method Post -Headers $headers -Body ([Text.Encoding]::UTF8.GetBytes($request)) -ContentType 'application/json; charset=utf-8'
 Invoke-RestMethod "$baseUrl/shutdown" -Method Post -Headers $headers
 ```
 
 `POST /v1/chat/completions`에 `stream: true`를 주면 SSE로 응답합니다. `max_tokens`와 `max_completion_tokens` 중 하나를 사용합니다. `system`, `user`, `assistant` 메시지와 사용량 포함 스트리밍을 지원합니다. `GET /health`도 같은 Bearer 키를 사용합니다. `POST /shutdown`은 워커를 종료하고 서버를 닫습니다.
 
+## Docker Desktop의 OpenWebUI에서 연결
+
+OpenWebUI 관리자 설정의 **Connections → OpenAI**에서 API 주소로 `http://host.docker.internal:8040/v1`을 입력합니다. `8040`은 서버에서 사용한 포트로 바꿉니다. API 키에는 실행기의 **API 키 복사**로 가져온 값을 입력합니다. 실행기에서 서버를 다시 시작하면 새로 발급한 키로 연결 설정을 갱신합니다. [OpenWebUI 연결 문서](https://docs.openwebui.com/getting-started/quick-start/connect-a-provider/starting-with-openai-compatible/)
+
+OpenWebUI 0.13.5에서는 **관리자 패널 → 설정 → 모델 → 편집 → 기능**에서 이 서버에 연결된 모델의 **내장(빌트인) 도구**를 끄고 저장합니다. OpenWebUI는 이 기능이 켜져 있으면 일반 채팅에도 `tools` 필드를 추가하며, light-llm-serve는 이 필드를 거부합니다. [OpenWebUI 모델별 도구 설정](https://docs.openwebui.com/features/extensibility/plugin/tools/#disabling-builtin-tools-per-model)
+
 ## 모델과 하드웨어
 
-- 등록된 모델은 첫 요청에서 SHA-256과 GGUF 메타데이터를 확인한 뒤 로드합니다. `max_loaded`가 2 이상이면 다른 모델의 요청을 동시에 처리할 수 있습니다. 같은 모델에 활성 요청은 한 개입니다. 새 모델이 예산을 넘기면 가장 오래 유휴 상태인 모델부터 종료합니다. 활성 요청만 남아 자리가 없으면 HTTP 429를 반환합니다.
+- 등록된 모델은 첫 요청에서 SHA-256과 GGUF 메타데이터를 확인한 뒤 로드합니다. `max_loaded`가 2 이상이면 다른 모델의 요청을 동시에 처리할 수 있습니다. 같은 모델에 활성 요청은 한 개입니다. 새 모델이 예산을 넘기면 가장 오래 유휴 상태인 모델부터 종료합니다. 모델이나 메모리 예산이 사용 중이면 서버 전체에서 최대 네 요청이 최대 45초 동안 빈자리를 기다립니다. 대기 자리가 없거나 제한 시간이 지나면 HTTP 429를 반환합니다.
 - `memory_budget_mib`는 등록된 GGUF 파일 크기와 모델별 `overhead_mib`의 합으로 계산하는 로드 예산입니다. 시작이나 설정 검증 시 `model footprint exceeds memory budget` 오류가 뜨면, 사용 가능한 메모리에 여유가 있는 경우 화면의 **예산 MiB** 또는 `serve.json`의 `memory_budget_mib`를 메시지에 표시된 최솟값 이상으로 설정합니다. 메모리가 부족하면 더 작은 GGUF를 선택합니다. 운영체제가 강제하는 RAM·VRAM 한도는 별도로 설정해야 합니다. `context`를 늘리거나 VLM을 등록할 때 런타임 메모리를 측정해 여유분을 조정합니다.
 - `kv_cache`는 기본 `f16` 또는 저비트 `q8_0`, `q4_0`을 선택합니다. 저비트 KV 캐시 지원 여부는 모델과 백엔드에 따라 달라집니다. **KV 캐시를 RAM에 유지**(`kv_cache_on_cpu`)를 선택하면 GPU 오프로딩 시에도 KV 캐시를 시스템 RAM에 둡니다. [llama.cpp 서버 옵션](https://github.com/ggml-org/llama.cpp/blob/b12887/tools/server/README.md)
-- `template`은 모델에 맞는 llama.cpp 내장 템플릿을 선택합니다. 단일 파일 GGUF v3 모델을 지원합니다. VLM은 **편집**에서 맞는 GGUF 프로젝터를 선택하면 Chat Completions의 `image_url.url`로 8-bit RGB/RGBA PNG 데이터 URL 한 장을 받을 수 있습니다. 최대 이미지 크기는 1536 × 1536입니다.
+- `template`의 기본값 `auto`는 검증된 GGUF의 메타데이터에서 llama.cpp 내장 템플릿을 선택합니다. `DeepSeek-R1-Distill-Qwen-7B-Uncensored.Q4_K_M.gguf`는 `deepseek3`로 매핑됩니다. 자동 판별이 실패하거나 기존 모델에 템플릿을 직접 지정한 경우 **편집 → 채팅 템플릿**에서 값을 지정할 수 있습니다. 단일 파일 GGUF v3 모델을 지원합니다. VLM은 맞는 GGUF 프로젝터를 선택하면 `image_url.url`로 최대 1536 × 1536 크기의 8-bit RGB/RGBA PNG 데이터 URL 한 장을 받을 수 있습니다.
 
 | 실행 장치 | `device` | 동작 |
 | --- | --- | --- |
@@ -73,7 +79,7 @@ Invoke-RestMethod "$baseUrl/shutdown" -Method Post -Headers $headers
 | --- | --- | --- |
 | `max_tokens` | 128 | 1 이상이며 요청 상한 이하 |
 | `max_tokens_limit` | 2048 | 1~8192 |
-| `temperature` | llama.cpp 기본값 | 0~2 |
+| `temperature` | 0.1 | 0~2 |
 | `top_p` | llama.cpp 기본값 | 0~1 |
 
 ## 신뢰 경계와 검증
